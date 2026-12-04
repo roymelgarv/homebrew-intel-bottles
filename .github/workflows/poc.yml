@@ -42,7 +42,8 @@ jobs:
 
       - name: Expose external toolchains to superenv
         run: |
-          shims="$(brew --repository)/Library/Homebrew/shims/mac/super"
+          shims="$(brew ruby -e 'require "extend/ENV/super"; puts Superenv.bin')"
+          echo "superenv bin dir: $shims"; test -d "$shims"
           rust_bin="$(rustc --print sysroot)/bin"
           go_bin="$(dirname "$(command -v go)")"
           for t in "$rust_bin"/cargo "$rust_bin"/rustc "$rust_bin"/rustdoc \
