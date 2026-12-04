@@ -1,0 +1,84 @@
+name: poc-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      formula:
+        description: Formula from homebrew/core to bottle
+        required: true
+
+env:
+  HOMEBREW_DEVELOPER: "1"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_FROM_API: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    steps:
+      - name: Runner info
+        run: |
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          brew config
+          for t in cmake go cargo rustc pkgconf pkg-config pandoc; do printf '%-10s ' "$t"; command -v "$t" || echo "-"; done
+          brew list --formula --versions
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable && cargo --version
+
+      - name: Tap homebrew/core
+        run: |
+          brew update
+          brew tap homebrew/core --force
+
+      - name: Plan
+        id: plan
+        run: |
+          f="${{ inputs.formula }}"
+          echo "runtime deps (topological): $(brew deps --topological "$f" | tr '\n' ' ')"
+          echo "build deps: $(brew deps --include-build --1 "$f" | tr '\n' ' ')"
+          brew info "$f"
+
+      - name: Build runtime deps as bottles
+        run: |
+          f="${{ inputs.formula }}"
+          mkdir -p bottles
+          for d in $(brew deps --topological "$f"); do
+            if brew list --versions "$d" >/dev/null && [ -z "$(brew outdated --formula "$d")" ]; then
+              echo "::notice::$d already present on runner: $(brew list --versions "$d")"
+              brew uninstall --ignore-dependencies --force "$d"
+            fi
+            echo "::group::build $d"
+            brew install --build-bottle --ignore-dependencies "$d"
+            (cd bottles && brew bottle --json --no-rebuild "$d")
+            echo "::endgroup::"
+          done
+
+      - name: Build target bottle
+        run: |
+          f="${{ inputs.formula }}"
+          brew uninstall --ignore-dependencies --force "$f" 2>/dev/null || true
+          brew install --build-bottle --ignore-dependencies --verbose "$f"
+          cd bottles && brew bottle --json --no-rebuild "$f"
+          ls -la
+
+      - name: Linkage check
+        run: |
+          f="${{ inputs.formula }}"
+          brew linkage --test "$f" || true
+          brew test "$f" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bottles-${{ inputs.formula }}
+          path: bottles/
