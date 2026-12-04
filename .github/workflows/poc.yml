@@ -40,6 +40,19 @@ jobs:
           brew update
           brew tap homebrew/core --force
 
+      - name: Expose external toolchains to superenv
+        run: |
+          shims="$(brew --repository)/Library/Homebrew/shims/mac/super"
+          rust_bin="$(rustc --print sysroot)/bin"
+          go_bin="$(dirname "$(command -v go)")"
+          for t in "$rust_bin"/cargo "$rust_bin"/rustc "$rust_bin"/rustdoc \
+                   "$go_bin"/go "$go_bin"/gofmt \
+                   "$(command -v cmake)" "$(command -v pkgconf)" "$(command -v pkg-config)"; do
+            name="$(basename "$t")"
+            if [ -e "$shims/$name" ]; then echo "::warning::shim $name already exists, skipping"; continue; fi
+            ln -s "$(realpath "$t")" "$shims/$name" && echo "linked $name -> $(realpath "$t")"
+          done
+
       - name: Plan
         id: plan
         run: |
