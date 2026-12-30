@@ -1,0 +1,4 @@
+eza
+fnm
+gh
+zsh-autosuggestions

@@ -1,0 +1,127 @@
+name: bottles
+
+on:
+  schedule:
+    - cron: "37 10 * * *"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Formulae to check, separated by spaces (empty = packages.txt)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bottles
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          matrix="$(python3 scripts/plan.py)"
+          echo "matrix=$matrix" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      HOMEBREW_DEVELOPER: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      PANDOC_VERSION: "3.15"
+      PANDOC_SHA256: 90e0c66d00fb4dd2333c11d26498f57093548a68e58a1d0f5ffe874dd8624ca8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Toolchains
+        run: |
+          rustup update stable && rustup default stable
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pandoc.zip" \
+            "https://github.com/jgm/pandoc/releases/download/$PANDOC_VERSION/pandoc-$PANDOC_VERSION-x86_64-macOS.zip"
+          echo "$PANDOC_SHA256  $RUNNER_TEMP/pandoc.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/pandoc.zip" -d "$RUNNER_TEMP/pandoc"
+
+      - name: Update Homebrew
+        run: |
+          # The preinstalled azure-cli migrates to a cask during update and
+          # compiles openssl on the way (about 10 minutes).
+          brew uninstall --ignore-dependencies --force azure-cli || true
+          brew update
+          brew tap homebrew/core --force
+
+      - name: Expose external toolchains to superenv
+        run: |
+          # Avoids compiling rust, go, llvm, ghc... just to use them once.
+          shims="$(brew ruby -e 'require "extend/ENV/super"; puts Superenv.bin')"
+          test -d "$shims"
+          rust_bin="$(rustc --print sysroot)/bin"
+          go_bin="$(dirname "$(command -v go)")"
+          pandoc_bin="$(find "$RUNNER_TEMP/pandoc" -type f -name pandoc | head -1)"
+          "$pandoc_bin" --version | head -1
+          for t in "$rust_bin"/cargo "$rust_bin"/rustc "$rust_bin"/rustdoc \
+                   "$go_bin"/go "$go_bin"/gofmt "$pandoc_bin" "$(command -v cmake)"; do
+            name="$(basename "$t")"
+            [ -e "$shims/$name" ] || ln -s "$(realpath "$t")" "$shims/$name"
+          done
+
+      - name: Build
+        env:
+          ROOT: ${{ matrix.root }}
+          BUILD: ${{ matrix.build }}
+        run: scripts/build.sh "$ROOT" "$BUILD"
+
+      # Also after a failure: finished dependencies need not be rebuilt tomorrow.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bottles-${{ matrix.root }}
+          path: bottles/
+          if-no-files-found: ignore
+
+  publish:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p artifacts
+          python3 scripts/publish.py artifacts
+          git add index.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update bottle index"
+          git pull --rebase
+          git push
