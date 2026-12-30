@@ -1,0 +1,189 @@
+#!/usr/bin/python3
+"""Upgrade Homebrew packages on an Intel Mac without compiling anything.
+
+Uses official bottles when they exist and the ones from this repository when
+they do not. Packages whose bottle is not ready are skipped and reported.
+
+  brew-intel-upgrade            update, then upgrade formulae and casks
+  brew-intel-upgrade --dry-run  show the plan; changes nothing, skips brew update
+  brew-intel-upgrade --no-cask  leave casks alone
+"""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+
+REPO = "roymelgarv/homebrew-intel-bottles"
+INDEX_URL = f"https://raw.githubusercontent.com/{REPO}/main/index.json"
+ASSET_URL = f"https://github.com/{REPO}/releases/download/bottles/"
+BREW = "/usr/local/bin/brew"
+TAGS = {11: "big_sur", 12: "monterey", 13: "ventura", 14: "sonoma", 15: "sequoia", 26: "tahoe"}
+ENV = dict(
+    os.environ,
+    HOMEBREW_NO_AUTO_UPDATE="1",
+    HOMEBREW_NO_INSTALL_CLEANUP="1",
+    HOMEBREW_NO_AUTOREMOVE="1",
+    # Without this, brew may rebuild dependents from source.
+    HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1",
+    HOMEBREW_NO_ENV_HINTS="1",
+)
+
+
+def brew(*args, capture=False):
+    r = subprocess.run([BREW, *args], env=ENV, check=True, text=True,
+                       stdout=subprocess.PIPE if capture else None)
+    return r.stdout
+
+
+def version(f):
+    return f["versions"]["stable"] + (f"_{f['revision']}" if f.get("revision") else "")
+
+
+def make_plan(formulae, lookup, index, tags):
+    """Return (steps, blocked, extra).
+
+    steps: [(name, version, "official" | "ours")], dependencies first.
+    blocked: {requested formula: reason}; extra: installed but not needed.
+    """
+    known = {f["name"]: f for f in formulae}
+
+    def get(name):
+        if name not in known:
+            known[name] = lookup(name)
+        return known[name]
+
+    def closure(name, out):
+        for dep in get(name)["dependencies"]:
+            if dep not in out:
+                closure(dep, out)
+        if name not in out:
+            out.append(name)
+        return out
+
+    def source(f):
+        files = ((f.get("bottle") or {}).get("stable") or {}).get("files", {})
+        if any(t in files for t in tags):
+            return "official"
+        if index.get(f["name"], {}).get("version") == version(f):
+            return "ours"
+        return None
+
+    def current(f):
+        return version(f) in [i["version"] for i in f.get("installed", [])]
+
+    roots = [f["name"] for f in formulae if any(i.get("installed_on_request") for i in f["installed"])]
+    closures = {r: closure(r, []) for r in roots}
+    pending = {r: [n for n in c if not current(get(n))] for r, c in closures.items()}
+    blocked = {}
+    for r in roots:
+        for n in pending[r]:
+            if get(n).get("pinned"):
+                blocked[r] = f"{n} is pinned"
+            elif not source(get(n)):
+                blocked[r] = f"no bottle yet for {n} {version(get(n))}"
+            if r in blocked:
+                break
+    # Upgrading a library under a blocked package could break it: hold those too.
+    changed = True
+    while changed:
+        changed = False
+        for r in roots:
+            if r in blocked:
+                continue
+            for b in list(blocked):
+                shared = [n for n in pending[r] if n in closures[b]]
+                if shared:
+                    blocked[r] = f"shares {shared[0]} with {b}, which has to wait"
+                    changed = True
+                    break
+    steps = []
+    for r in roots:
+        if r not in blocked:
+            for n in pending[r]:
+                if n not in [s[0] for s in steps]:
+                    steps.append((n, version(get(n)), source(get(n))))
+    needed = {n for c in closures.values() for n in c}
+    extra = sorted(f["name"] for f in formulae if f["name"] not in needed)
+    return steps, blocked, extra
+
+
+def fetch(url, dest=None):
+    cmd = ["/usr/bin/curl", "-fsSL", "--retry", "3", url]
+    if dest:
+        cmd += ["-o", dest]
+    return subprocess.run(cmd, check=True, stdout=subprocess.PIPE).stdout
+
+
+def install(name, src, index, installed, tmp):
+    args = ["install", "--formula", "--force-bottle"]
+    if name not in installed:
+        args.append("--as-dependency")
+    if src == "ours":
+        entry = index[name]
+        path = os.path.join(tmp, os.path.basename(entry["file"]))
+        fetch(ASSET_URL + entry["asset"], path)
+        with open(path, "rb") as fh:
+            if hashlib.sha256(fh.read()).hexdigest() != entry["sha256"]:
+                sys.exit(f"Checksum mismatch for {name}; nothing was installed from it.")
+        # Dependencies are already in place: never let brew resolve (and build) them.
+        args += ["--ignore-dependencies", path]
+    else:
+        args.append(name)
+    brew(*args)
+
+
+def brew_is_busy():
+    r = subprocess.run(["/usr/bin/pgrep", "-f", r"brew\.rb (upgrade|install|reinstall|update)"],
+                       stdout=subprocess.PIPE)
+    return r.returncode == 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-cask", action="store_true")
+    opts = p.parse_args()
+
+    if platform.system() != "Darwin" or platform.machine() != "x86_64":
+        sys.exit("This only works on an Intel Mac.")
+    if not opts.dry_run:
+        if brew_is_busy():
+            sys.exit("Another brew command is running. Try again when it finishes.")
+        brew("update")
+
+    major = int(platform.mac_ver()[0].split(".")[0])
+    tags = [t for v, t in TAGS.items() if v <= major] + ["all"]
+    index = json.loads(fetch(INDEX_URL))
+    formulae = json.loads(brew("info", "--json=v2", "--installed", "--formula", capture=True))["formulae"]
+    installed = {f["name"] for f in formulae}
+
+    def lookup(name):
+        return json.loads(brew("info", "--json=v2", "--formula", name, capture=True))["formulae"][0]
+
+    steps, blocked, extra = make_plan(formulae, lookup, index, tags)
+    for name, ver, src in steps:
+        print(f"  upgrade  {name} {ver} ({'official bottle' if src == 'official' else 'our bottle'})")
+    for name, why in blocked.items():
+        print(f"  skip     {name}: {why}")
+    if not steps and not blocked:
+        print("  All requested formulae are up to date.")
+    if extra:
+        print(f"  ignored  {len(extra)} formulae nothing you requested needs: {' '.join(extra)}")
+    if opts.dry_run:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, _, src in steps:
+            install(name, src, index, installed, tmp)
+    if not opts.no_cask:
+        brew("upgrade", "--cask")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"Failed: {' '.join(map(str, e.cmd))}")
